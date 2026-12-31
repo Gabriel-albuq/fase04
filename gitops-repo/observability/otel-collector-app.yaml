@@ -1,0 +1,48 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: otel-collector
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://open-telemetry.github.io/opentelemetry-helm-charts
+    chart: opentelemetry-collector
+    targetRevision: 0.185.2
+    helm:
+      releaseName: otel-collector
+      valuesObject:
+        mode: daemonset # um pod em cada nó
+        fullnameOverride: otel-collector
+        image:
+          repository: otel/opentelemetry-collector-contrib
+        presets:
+          logsCollection: { enabled: true } # lê os logs dos contêineres
+          kubernetesAttributes: { enabled: true } # marca pod e namespace
+        service: { enabled: true } # endereço para os seus serviços
+        resources:
+          requests: { memory: 128Mi, cpu: 100m }
+          limits: { memory: 512Mi }
+        config:
+          exporters:
+            otlp_http/loki:
+              endpoint: http://loki.monitoring.svc.cluster.local:3100/otlp
+            prometheusremotewrite:
+              endpoint: http://kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090/api/v1/write
+              resource_to_telemetry_conversion: { enabled: true }
+            debug: {}
+          service:
+            pipelines:
+              logs:
+                exporters: [otlp_http/loki]
+              metrics:
+                exporters: [prometheusremotewrite]
+              traces:
+                exporters: [debug] # trocaremos pelo New Relic
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
