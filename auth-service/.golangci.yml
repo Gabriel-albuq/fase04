@@ -1,0 +1,12 @@
+# golangci-lint v2
+# Exceção própria do projeto: errcheck do json.Encoder.Encode nos handlers HTTP.
+# O status já foi enviado antes do Encode, então não há como avisar o cliente.
+version: "2"
+linters:
+  exclusions:
+    # Mesmas exceções que o golangci-lint v1 aplicava por padrão (Close, Flush etc.)
+    presets:
+      - std-error-handling
+    rules:
+      - linters: [errcheck]
+        text: 'Encode. is not checked'

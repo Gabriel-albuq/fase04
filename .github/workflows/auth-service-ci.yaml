@@ -1,0 +1,266 @@
+# auth-service-ci.yaml
+# CI do auth-service: roda em PR e em push na main, só quando a pasta do serviço muda
+
+name: auth-service CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "auth-service/**"
+      - ".github/workflows/auth-service-ci.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "auth-service/**"
+      - ".github/workflows/auth-service-ci.yaml"
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: auth-service # Mesmo nome criado pelo módulo ecr do Terraform
+
+# Todos os comandos rodam dentro da pasta do serviço
+defaults:
+  run:
+    working-directory: auth-service
+
+jobs:
+  # ==========================================================================
+  # Job 1: Build & Unit Test
+  build-test:
+    name: 🔨 Build & Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v4
+
+      - name: 🐹 Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: auth-service/go.sum
+
+      - name: 🏗️ Build
+        run: go build ./...
+
+      - name: 🧪 Test
+        run: go test -v ./...
+
+  # ==========================================================================
+  # Job 2: Linter / Static Analysis
+  lint:
+    name: 🧹 Lint
+    runs-on: ubuntu-latest
+    needs: build-test
+
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v4
+
+      - name: 🐹 Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: auth-service/go.sum
+
+      - name: 🔍 golangci-lint
+        uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.16.0
+          working-directory: auth-service
+          # A exceção fica em auth-service/.golangci.yml
+          # Exceção do errcheck só para json.NewEncoder(w).Encode(...) nos handlers HTTP:
+          # o Encode retorna um erro que o código não verifica, e o lint alertava isso.
+          # Ignoramos porque o status (200/201) já foi enviado antes do Encode, então não há como avisar o cliente.
+          # O errcheck continua valendo para todo o resto (banco, arquivos etc.)
+
+  # ==========================================================================
+  # Job 3: Security Scan (SCA + SAST) - vulnerabilidade crítica bloqueia a pipeline
+  security:
+    name: 🛡️ Security Scan
+    runs-on: ubuntu-latest
+    needs: lint
+
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v4
+
+      - name: 🐹 Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: auth-service/go.sum
+
+      # SCA: CVEs nas dependências do go.mod
+      # Histórico: barrou golang.org/x/crypto v0.20.0 (CVE-2024-45337, CRITICAL). Corrigido no
+      # auth-service/go.mod subindo para v0.31.0 (primeira com a correção, compatível com Go 1.21), sem ignorar a CVE aqui.
+      - name: 📦 SCA - Trivy
+        run: |
+          docker run --rm -v "$PWD:/src" aquasec/trivy:0.56.2 \
+            fs --scanners vuln --severity CRITICAL --exit-code 1 --no-progress /src
+
+      # SAST: padrões inseguros no código
+      - name: 🔐 SAST - gosec
+        if: ${{ !cancelled() }}
+        run: |
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.31.0
+          gosec -severity high -confidence medium ./...
+
+  # ==========================================================================
+  # Job 4: Docker Build & Push - no PR só build + scan; push no ECR só em push na main
+  docker:
+    name: 🐳 Docker Build & Push
+    runs-on: ubuntu-latest
+    needs: security
+    outputs:
+      image-tag: ${{ steps.tag.outputs.tag }} # Usado depois pelo job de GitOps
+
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v4
+
+      - name: 🔑 Configure AWS credentials
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_ECR_PUSH == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: 🔓 Login to Amazon ECR
+        id: ecr
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_ECR_PUSH == 'true'
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: 🏷️ Set image tag
+        id: tag
+        run: echo "tag=v1.0.0-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: 🐳 Docker build
+        run: docker build --platform linux/amd64 -t "$ECR_REPOSITORY:${{ steps.tag.outputs.tag }}" .
+
+      # Container scan: CVEs no sistema da imagem (alpine) e no binário
+      - name: 🔎 Container scan - Trivy
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.56.2 \
+            image --severity CRITICAL --exit-code 1 --no-progress "$ECR_REPOSITORY:${{ steps.tag.outputs.tag }}"
+
+      - name: 📤 Push to ECR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_ECR_PUSH == 'true'
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          docker tag "$ECR_REPOSITORY:$TAG" "$REGISTRY/$ECR_REPOSITORY:$TAG"
+          docker push "$REGISTRY/$ECR_REPOSITORY:$TAG"
+          echo "Imagem enviada: \`$REGISTRY/$ECR_REPOSITORY:$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ==========================================================================
+  # Job 5: Update GitOps - grava a tag nova no overlay; o ArgoCD sincroniza a partir do commit
+  # Não gera loop: o push com GITHUB_TOKEN não dispara workflows e o paths do CI não inclui gitops-repo/
+  update-gitops:
+    name: 🚀 Update GitOps
+    runs-on: ubuntu-latest
+    needs: docker
+    # Só quando a imagem foi de fato enviada ao ECR (mesma condição do push)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_ECR_PUSH == 'true'
+    permissions:
+      contents: write # Necessário para o push com o GITHUB_TOKEN
+    # Um update por vez no repo inteiro: evita dois serviços dando push ao mesmo tempo
+    concurrency:
+      group: gitops-update
+      cancel-in-progress: false
+
+    defaults:
+      run:
+        working-directory: gitops-repo/applications/auth-service/overlays/production
+
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: main # Ponta da main (não o commit que disparou), para o push não ser rejeitado
+
+      - name: 🏷️ Update image tag
+        env:
+          REGISTRY: 798350130470.dkr.ecr.us-east-1.amazonaws.com # Mesmo newName do overlay
+          TAG: ${{ needs.docker.outputs.image-tag }}
+        run: |
+          kustomize edit set image "$ECR_REPOSITORY=$REGISTRY/$ECR_REPOSITORY:$TAG"
+          git diff
+
+      - name: 📤 Commit & push
+        env:
+          TAG: ${{ needs.docker.outputs.image-tag }}
+        run: |
+          if git diff --quiet; then
+            echo "Tag $TAG já está no overlay, nada a commitar" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore($ECR_REPOSITORY): image $TAG"
+          # Se outro commit entrou na main nesse meio tempo, rebase e tenta de novo
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push origin main && break
+            [ "$i" = 3 ] && exit 1
+            sleep 5
+          done
+          echo "GitOps atualizado: \`$ECR_REPOSITORY:$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================
+  # JOB 6: Pipeline Summary
+  pipeline-summary:
+    name: 📊 Pipeline Summary
+    runs-on: ubuntu-latest
+    needs: [build-test, lint, security, docker, update-gitops]
+    if: always()
+
+    # Sem checkout a pasta auth-service não existe, então este job roda na raiz
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
+
+    steps:
+      - name: 📊 Complete Pipeline Summary
+        env:
+          IMAGE_TAG: ${{ needs.docker.outputs.image-tag }}
+          BUILD: ${{ needs.build-test.result }}
+          LINT: ${{ needs.lint.result }}
+          SECURITY: ${{ needs.security.result }}
+          DOCKER: ${{ needs.docker.result }}
+          GITOPS: ${{ needs.update-gitops.result }}
+          PUSHED: ${{ needs.docker.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_ECR_PUSH == 'true' }}
+        run: |
+          # Resultado real do job -> ícone
+          icon() {
+            case "$1" in
+              success) echo "✅" ;;
+              failure) echo "❌" ;;
+              skipped) echo "⏭️" ;;
+              *) echo "⏹️" ;;
+            esac
+          }
+
+          if [ "$PUSHED" = "true" ]; then
+            STATUS="🎉 **READY - Image pushed to ECR**"
+          elif [ "$DOCKER" = "success" ]; then
+            STATUS="🔍 **VALIDATED - Image built and scanned, not pushed (PR or ENABLE_ECR_PUSH off)**"
+          else
+            STATUS="🚫 **FAILED - Pipeline stopped before publishing the image**"
+          fi
+
+          echo "## 🚀 CI Pipeline Complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Pipeline Steps:" >> $GITHUB_STEP_SUMMARY
+          echo "1. 🔨 **Build & Test:** $(icon "$BUILD") $BUILD" >> $GITHUB_STEP_SUMMARY
+          echo "2. 🧹 **Lint:** $(icon "$LINT") $LINT" >> $GITHUB_STEP_SUMMARY
+          echo "3. 🛡️ **Security Scan:** $(icon "$SECURITY") $SECURITY" >> $GITHUB_STEP_SUMMARY
+          echo "4. 🐳 **Docker Build & Push:** $(icon "$DOCKER") $DOCKER" >> $GITHUB_STEP_SUMMARY
+          echo "5. 🚀 **Update GitOps:** $(icon "$GITOPS") $GITOPS" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Deployment Details:" >> $GITHUB_STEP_SUMMARY
+          echo "- **Image:** \`$ECR_REPOSITORY:${IMAGE_TAG:-not built}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Event:** \`${{ github.event_name }}\` on \`${{ github.ref_name }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Status:** $STATUS" >> $GITHUB_STEP_SUMMARY
