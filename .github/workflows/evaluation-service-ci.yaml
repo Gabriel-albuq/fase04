@@ -265,3 +265,5 @@ jobs:
           echo "- **Image:** \`$ECR_REPOSITORY:${IMAGE_TAG:-not built}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **Event:** \`${{ github.event_name }}\` on \`${{ github.ref_name }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **Status:** $STATUS" >> $GITHUB_STEP_SUMMARY
+
+# gera as imagens da Fase 4
