@@ -1,0 +1,41 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: loki
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://grafana-community.github.io/helm-charts
+    chart: loki
+    targetRevision: 22.8.3
+    helm:
+      valuesObject:
+        deploymentMode: Monolithic # tudo em um pod só
+        loki:
+          auth_enabled: false
+          commonConfig:
+            replication_factor: 1 # uma cópia dos dados
+          storage:
+            type: filesystem # disco do pod, sem S3
+          useTestSchema: true # formato de índice pronto
+        singleBinary:
+          replicas: 1
+          persistence:
+            enabled: false
+        # Peças do modo distribuído e extras, desligadas
+        read: { replicas: 0 }
+        write: { replicas: 0 }
+        backend: { replicas: 0 }
+        gateway: { enabled: false }
+        chunksCache: { enabled: false }
+        resultsCache: { enabled: false }
+        lokiCanary: { enabled: false }
+        test: { enabled: false }
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true

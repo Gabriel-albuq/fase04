@@ -23,6 +23,11 @@ spec:
             existingSecret: grafana-admin
             userKey: admin-user
             passwordKey: admin-password
+          additionalDataSources:
+            - name: Loki
+              type: loki
+              access: proxy
+              url: http://loki.monitoring.svc.cluster.local:3100
         prometheus:
           prometheusSpec:
             # Permite que o OTel Collector envie métricas
